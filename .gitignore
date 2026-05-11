@@ -1,0 +1,15 @@
+# Session state (contains auth cookies - NEVER commit)
+.rpow-session.json
+.rpow-*.json
+*.tmp
+
+# Compiled native miner binary
+rpow-native-miner
+rpow-gpu-miner
+
+# Node
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
