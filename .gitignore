@@ -1,6 +1,7 @@
 # Session state (contains auth cookies - NEVER commit)
 .rpow-session.json
 .rpow-*.json
+accounts/
 *.tmp
 
 # Compiled native miner binary

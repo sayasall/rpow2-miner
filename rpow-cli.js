@@ -12,6 +12,8 @@ const { Worker } = require("worker_threads");
 const DEFAULT_SITE_ORIGIN = "https://rpow2.com";
 const DEFAULT_API_ORIGIN = "https://api.rpow2.com";
 const DEFAULT_STATE = path.join(__dirname, ".rpow-session.json");
+const ACCOUNTS_DIR = path.join(__dirname, "accounts");
+const ACCOUNTS_CONFIG = path.join(ACCOUNTS_DIR, ".config.json");
 const MINER_WORKER = path.join(__dirname, "rpow-miner-worker.js");
 const NATIVE_MINER = path.join(__dirname, "rpow-native-miner");
 const GPU_MINER = path.join(__dirname, "rpow-gpu-miner");
@@ -140,6 +142,73 @@ function responseSetCookies(headers) {
   if (typeof headers.getSetCookie === "function") return headers.getSetCookie();
   const single = headers.get("set-cookie");
   return single ? [single] : [];
+}
+
+function parseCookieString(cookieStr) {
+  const cookies = {};
+  for (const pair of String(cookieStr).split(";").map((s) => s.trim()).filter(Boolean)) {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    cookies[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+  }
+  return cookies;
+}
+
+// ─── Account Management ─────────────────────────────────────────────────────
+function isValidAccountName(name) {
+  return typeof name === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(name);
+}
+
+function ensureAccountsDir() {
+  fs.mkdirSync(ACCOUNTS_DIR, { recursive: true });
+}
+
+function accountPath(name) {
+  return path.join(ACCOUNTS_DIR, `${name}.json`);
+}
+
+function listAccountNames() {
+  if (!fs.existsSync(ACCOUNTS_DIR)) return [];
+  return fs.readdirSync(ACCOUNTS_DIR)
+    .filter((f) => f.endsWith(".json") && !f.startsWith("."))
+    .map((f) => f.slice(0, -5))
+    .filter(isValidAccountName)
+    .sort();
+}
+
+function loadAccountsConfig() {
+  try { return JSON.parse(fs.readFileSync(ACCOUNTS_CONFIG, "utf8")); }
+  catch (err) { if (err.code === "ENOENT") return {}; throw err; }
+}
+
+function saveAccountsConfig(config) {
+  ensureAccountsDir();
+  const tmp = `${ACCOUNTS_CONFIG}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n");
+  fs.renameSync(tmp, ACCOUNTS_CONFIG);
+}
+
+function resolveStateFile(args) {
+  if (args.state) return args.state;
+  const requested = args.account || args.a;
+  if (requested === true) throw new Error("--account requires a name");
+  if (requested) {
+    if (!isValidAccountName(requested)) throw new Error(`invalid account name: ${requested} (allowed: letters/digits/._-)`);
+    ensureAccountsDir();
+    return accountPath(requested);
+  }
+  const config = loadAccountsConfig();
+  if (config.default && isValidAccountName(config.default) && fs.existsSync(accountPath(config.default))) {
+    return accountPath(config.default);
+  }
+  return DEFAULT_STATE;
+}
+
+function resolveAccountList(args) {
+  if (typeof args.accounts === "string" && args.accounts) {
+    return args.accounts.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  return listAccountNames();
 }
 
 // ─── HTTP Client ────────────────────────────────────────────────────────────
@@ -298,6 +367,46 @@ function mineSolutionParallel(challenge, state, stateFile, logEveryMs, workerCou
   });
 }
 
+async function mineOneToken(client, options) {
+  let challenge = client.state.challenge;
+  const expired = challenge?.expires_at && Date.now() >= Date.parse(challenge.expires_at) - 5000;
+  if (!challenge || expired) {
+    challenge = await client.api("POST", "/challenge");
+    client.state.challenge = challenge;
+    client.state.mining = { challenge_id: challenge.challenge_id, nonce: "0", hashes: "0" };
+    client.save();
+  }
+
+  log("info", "challenge", { id: challenge.challenge_id, difficulty: `${challenge.difficulty_bits} bits`, expires: challenge.expires_at });
+
+  let solution;
+  try {
+    solution = options.engine === "native"
+      ? await mineSolutionNative(challenge, client.state, client.stateFile, options.logEveryMs, options.workers)
+      : await mineSolutionParallel(challenge, client.state, client.stateFile, options.logEveryMs, options.workers);
+  } catch (err) {
+    if (err.code === "CHALLENGE_EXPIRED") {
+      client.state.challenge = null; client.state.mining = null; client.save();
+    }
+    throw err;
+  }
+
+  log("info", "solution found", { nonce: solution.solution_nonce, speed: solution.speed, elapsed_ms: solution.elapsed_ms });
+
+  let result;
+  try {
+    result = await client.api("POST", "/mint", { challenge_id: challenge.challenge_id, solution_nonce: solution.solution_nonce });
+  } catch (err) {
+    client.state.challenge = null; client.state.mining = null; client.save();
+    throw err;
+  }
+  client.state.last_mint = result;
+  client.state.challenge = null;
+  client.state.mining = null;
+  client.save();
+  return result;
+}
+
 function mineSolutionNative(challenge, state, stateFile, logEveryMs, workerCount) {
   if (!fs.existsSync(NATIVE_MINER)) throw new Error(`native miner not built. Run: ./build-native.sh`);
   return new Promise((resolve, reject) => {
@@ -352,32 +461,303 @@ async function promptLine(label) {
   return new Promise((resolve) => rl.question(label, (ans) => { rl.close(); resolve(ans.trim()); }));
 }
 
+// ─── Mining Runners ─────────────────────────────────────────────────────────
+function parseMineOptions(args) {
+  const target = Number(args.count || args.tokens || Infinity);
+  const workers = Number(args.workers || defaultWorkerCount());
+  const engine = args.engine || (fs.existsSync(NATIVE_MINER) ? "native" : "node");
+  const logEveryMs = Number(args["log-every-ms"] || (engine === "native" ? 1000 : 5000));
+  if (!Number.isFinite(target) && target !== Infinity) throw new Error("--count must be a number");
+  if (!Number.isInteger(workers) || workers < 1) throw new Error("--workers must be >= 1");
+  if (!["native", "node"].includes(engine)) throw new Error("--engine must be native or node");
+  return { target, workers, engine, logEveryMs };
+}
+
+async function runSingleAccountMine(client, args) {
+  const { target, workers, engine, logEveryMs } = parseMineOptions(args);
+
+  try { await client.api("GET", "/me"); }
+  catch (err) {
+    if (err.code === "UNAUTHORIZED") {
+      log("error", "not logged in. Run: node rpow-cli.js set-cookies");
+      process.exitCode = 1; return;
+    }
+    throw err;
+  }
+
+  log("success", "session valid, starting miner", { engine, workers, target: target === Infinity ? "unlimited" : target });
+
+  let minted = 0, consecutiveFailures = 0;
+  while (minted < target) {
+    try {
+      const result = await mineOneToken(client, { engine, workers, logEveryMs });
+      minted++;
+      consecutiveFailures = 0;
+      log("success", "minted", { ...result, minted, target: target === Infinity ? "unlimited" : target });
+      if (minted < target) {
+        const delay = postMintDelayMs();
+        log("info", `cooldown ${delay}ms`);
+        await sleep(delay);
+      }
+    } catch (err) {
+      if (err.code === "UNAUTHORIZED") {
+        log("error", "session expired. Re-run: node rpow-cli.js set-cookies");
+        break;
+      }
+      if (err.code === "CHALLENGE_EXPIRED") {
+        log("warn", "challenge expired, getting fresh one");
+        continue;
+      }
+      if (isRecoverableMineError(err)) {
+        consecutiveFailures++;
+        const delay = mineRetryDelayMs(consecutiveFailures, err);
+        log("warn", `mine failed, retry in ${delay}ms`, { error: err.message });
+        await sleep(delay); continue;
+      }
+      throw err;
+    }
+  }
+
+  log("success", "mining complete", { minted });
+}
+
+async function runMultiAccountMine(args, names) {
+  const { target, workers, engine, logEveryMs } = parseMineOptions(args);
+  const apiOrigin = args.api || DEFAULT_API_ORIGIN;
+  const siteOrigin = args.site || DEFAULT_SITE_ORIGIN;
+  const timeoutMs = args.timeout || 20000;
+  const retries = args.retries || 5;
+
+  const accounts = [];
+  for (const name of names) {
+    if (!isValidAccountName(name)) { log("warn", "invalid account name, skipping", { name }); continue; }
+    const stateFile = accountPath(name);
+    if (!fs.existsSync(stateFile)) { log("warn", "account not found, skipping", { name, path: stateFile }); continue; }
+    const client = new RpowClient({ apiOrigin, siteOrigin, stateFile, timeoutMs, retries });
+    if (!client.state.cookies || Object.keys(client.state.cookies).length === 0) {
+      log("warn", "account has no cookies, skipping", { name });
+      continue;
+    }
+    try {
+      await client.api("GET", "/me");
+      accounts.push({ name, client, minted: 0, active: true, failures: 0 });
+    } catch (err) {
+      log("warn", "account session invalid, skipping", { name, error: err.message });
+    }
+  }
+
+  if (accounts.length === 0) {
+    log("error", "no valid accounts available. Add cookies via: node rpow-cli.js accounts add <name> --cookies \"...\"");
+    process.exitCode = 1; return;
+  }
+
+  log("success", "multi-account miner ready", {
+    accounts: accounts.map((a) => a.name),
+    engine, workers,
+    per_account_target: target === Infinity ? "unlimited" : target,
+  });
+
+  while (true) {
+    let actedThisRound = 0;
+    for (const a of accounts) {
+      if (!a.active) continue;
+      if (a.minted >= target) continue;
+
+      log("info", "account turn", { account: a.name, minted: a.minted, target: target === Infinity ? "unlimited" : target });
+
+      try {
+        const result = await mineOneToken(a.client, { engine, workers, logEveryMs });
+        a.minted++;
+        a.failures = 0;
+        actedThisRound++;
+        log("success", "minted", { account: a.name, ...result, minted: a.minted, target: target === Infinity ? "unlimited" : target });
+      } catch (err) {
+        if (err.code === "UNAUTHORIZED") {
+          log("warn", "account session expired, deactivating", { account: a.name });
+          a.active = false; continue;
+        }
+        if (err.code === "CHALLENGE_EXPIRED") {
+          log("warn", "challenge expired, getting fresh one", { account: a.name });
+          continue;
+        }
+        if (isRecoverableMineError(err)) {
+          a.failures++;
+          const delay = mineRetryDelayMs(a.failures, err);
+          log("warn", `mine failed, retry in ${delay}ms`, { account: a.name, error: err.message });
+          await sleep(delay); continue;
+        }
+        log("warn", "unrecoverable error, deactivating account", { account: a.name, error: err.message });
+        a.active = false;
+      }
+
+      const stillWorking = accounts.some((x) => x.active && x.minted < target);
+      if (stillWorking) {
+        const delay = postMintDelayMs();
+        log("info", `cooldown ${delay}ms`);
+        await sleep(delay);
+      }
+    }
+    if (accounts.every((a) => !a.active || a.minted >= target)) break;
+    if (actedThisRound === 0) {
+      log("warn", "no account could mine this round, stopping");
+      break;
+    }
+  }
+
+  log("success", "multi-account mining complete", {
+    results: accounts.map((a) => ({ name: a.name, minted: a.minted, active: a.active })),
+  });
+}
+
+async function importLegacyState(name) {
+  if (!isValidAccountName(name)) throw new Error(`invalid account name: ${name}`);
+  if (!fs.existsSync(DEFAULT_STATE)) throw new Error(`legacy state not found: ${DEFAULT_STATE}`);
+  ensureAccountsDir();
+  const target = accountPath(name);
+  if (fs.existsSync(target)) throw new Error(`account already exists: ${name}`);
+  fs.copyFileSync(DEFAULT_STATE, target);
+  return target;
+}
+
 // ─── Main ───────────────────────────────────────────────────────────────────
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
-  const command = args._[0] || "help";
-  const client = new RpowClient({
+function buildClient(args) {
+  return new RpowClient({
     apiOrigin: args.api || DEFAULT_API_ORIGIN,
     siteOrigin: args.site || DEFAULT_SITE_ORIGIN,
-    stateFile: args.state || DEFAULT_STATE,
+    stateFile: resolveStateFile(args),
     timeoutMs: args.timeout || 20000,
     retries: args.retries || 5,
   });
+}
+
+async function handleAccountsCommand(args) {
+  const sub = args._[1] || "list";
+
+  if (sub === "list") {
+    const config = loadAccountsConfig();
+    const names = listAccountNames();
+    if (!names.length) {
+      log("info", "no accounts configured. Add one with: node rpow-cli.js accounts add <name> --cookies \"...\"");
+      if (fs.existsSync(DEFAULT_STATE)) log("info", "legacy session detected. Import with: node rpow-cli.js accounts import-legacy <name>", { path: DEFAULT_STATE });
+      return;
+    }
+    for (const name of names) {
+      const state = loadState(accountPath(name));
+      const hasCookies = !!state.cookies && Object.keys(state.cookies).length > 0;
+      log("info", "account", {
+        name,
+        default: config.default === name,
+        cookies: hasCookies,
+        updated_at: state.updated_at || null,
+      });
+    }
+    return;
+  }
+
+  if (sub === "add") {
+    const name = args._[2] || args.name;
+    if (!name || name === true) { log("error", "missing account name. Usage: accounts add <name> [--cookies \"...\"]"); process.exitCode = 1; return; }
+    if (!isValidAccountName(name)) { log("error", "invalid account name (allowed: letters/digits/._-, max 64)", { name }); process.exitCode = 1; return; }
+    ensureAccountsDir();
+    const stateFile = accountPath(name);
+    const accountClient = new RpowClient({
+      apiOrigin: args.api || DEFAULT_API_ORIGIN,
+      siteOrigin: args.site || DEFAULT_SITE_ORIGIN,
+      stateFile,
+      timeoutMs: args.timeout || 20000,
+      retries: args.retries || 5,
+    });
+    let cookieStr = args.cookies;
+    if (cookieStr === true || !cookieStr) {
+      if (args["cookies-file"]) cookieStr = fs.readFileSync(args["cookies-file"], "utf8").trim();
+      else cookieStr = await promptLine(`Cookies for ${name}: `);
+    }
+    if (!cookieStr) { log("error", "no cookies provided"); process.exitCode = 1; return; }
+    accountClient.state.cookies = parseCookieString(cookieStr);
+    accountClient.save();
+    log("success", "account saved", { name, path: stateFile });
+    try { const me = await accountClient.api("GET", "/me"); log("success", "session active", me); }
+    catch (err) { log("warn", "session validation failed - cookies may be expired", { error: err.message }); }
+    const config = loadAccountsConfig();
+    if (!config.default) { config.default = name; saveAccountsConfig(config); log("info", "set as default account", { name }); }
+    return;
+  }
+
+  if (sub === "remove" || sub === "rm" || sub === "delete") {
+    const name = args._[2] || args.name;
+    if (!name || name === true) { log("error", "missing account name"); process.exitCode = 1; return; }
+    if (!isValidAccountName(name)) { log("error", "invalid account name", { name }); process.exitCode = 1; return; }
+    const stateFile = accountPath(name);
+    if (!fs.existsSync(stateFile)) { log("error", "account not found", { name }); process.exitCode = 1; return; }
+    fs.unlinkSync(stateFile);
+    const config = loadAccountsConfig();
+    if (config.default === name) { delete config.default; saveAccountsConfig(config); }
+    log("success", "account removed", { name });
+    return;
+  }
+
+  if (sub === "use" || sub === "set-default") {
+    const name = args._[2] || args.name;
+    if (!name || name === true) { log("error", "missing account name"); process.exitCode = 1; return; }
+    if (!isValidAccountName(name)) { log("error", "invalid account name", { name }); process.exitCode = 1; return; }
+    if (!fs.existsSync(accountPath(name))) { log("error", "account not found", { name }); process.exitCode = 1; return; }
+    const config = loadAccountsConfig();
+    config.default = name;
+    saveAccountsConfig(config);
+    log("success", "default account set", { name });
+    return;
+  }
+
+  if (sub === "current") {
+    const config = loadAccountsConfig();
+    log("info", "current account", { default: config.default || null, state_file: resolveStateFile(args) });
+    return;
+  }
+
+  if (sub === "import-legacy") {
+    const name = args._[2] || args.name;
+    if (!name || name === true) { log("error", "missing account name. Usage: accounts import-legacy <name>"); process.exitCode = 1; return; }
+    try {
+      const target = await importLegacyState(name);
+      log("success", "legacy state imported", { name, path: target });
+      const config = loadAccountsConfig();
+      if (!config.default) { config.default = name; saveAccountsConfig(config); log("info", "set as default account", { name }); }
+    } catch (err) {
+      log("error", err.message);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  log("error", `unknown subcommand: accounts ${sub}`);
+  log("info", "available: list | add <name> | remove <name> | use <name> | current | import-legacy <name>");
+  process.exitCode = 1;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const command = args._[0] || "help";
+
+  // ─── ACCOUNTS: Multi-account management ───────────────────────────────────
+  if (command === "accounts") {
+    await handleAccountsCommand(args);
+    return;
+  }
 
   // ─── SET-COOKIES: Primary login method ────────────────────────────────────
   if (command === "set-cookies") {
-    log("info", "Paste your session cookies from browser DevTools");
+    const client = buildClient(args);
+    log("info", "Paste your session cookies from browser DevTools", { state_file: client.stateFile });
     log("info", "How: login at https://rpow2.com → F12 → Network tab → click any request to api.rpow2.com → copy Cookie header value");
-    const cookieStr = args.cookies || await promptLine("Cookies: ");
+    let cookieStr = args.cookies;
+    if (cookieStr === true || !cookieStr) {
+      if (args["cookies-file"]) cookieStr = fs.readFileSync(args["cookies-file"], "utf8").trim();
+      else cookieStr = await promptLine("Cookies: ");
+    }
     if (!cookieStr) { log("error", "no cookies provided"); process.exitCode = 1; return; }
 
-    const pairs = cookieStr.split(";").map(s => s.trim()).filter(Boolean);
-    client.state.cookies = {};
-    for (const pair of pairs) {
-      const eq = pair.indexOf("=");
-      if (eq <= 0) continue;
-      client.state.cookies[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
-    }
+    if (args.account || args.a) ensureAccountsDir();
+    client.state.cookies = parseCookieString(cookieStr);
     client.save();
 
     try {
@@ -392,6 +772,25 @@ async function main() {
 
   // ─── STATUS ───────────────────────────────────────────────────────────────
   if (command === "me" || command === "status") {
+    if (args.all || args.accounts) {
+      const names = resolveAccountList(args);
+      if (!names.length) { log("error", "no accounts configured"); process.exitCode = 1; return; }
+      for (const name of names) {
+        const stateFile = accountPath(name);
+        if (!fs.existsSync(stateFile)) { log("warn", "account not found, skipping", { name }); continue; }
+        const c = new RpowClient({
+          apiOrigin: args.api || DEFAULT_API_ORIGIN,
+          siteOrigin: args.site || DEFAULT_SITE_ORIGIN,
+          stateFile,
+          timeoutMs: args.timeout || 20000,
+          retries: args.retries || 5,
+        });
+        try { const me = await c.api("GET", "/me"); log("info", "account", { name, ...me }); }
+        catch (err) { log("warn", "account check failed", { name, error: err.message }); }
+      }
+      return;
+    }
+    const client = buildClient(args);
     const me = await client.api("GET", "/me");
     log("info", "account", me);
     return;
@@ -399,99 +798,35 @@ async function main() {
 
   // ─── MINE ─────────────────────────────────────────────────────────────────
   if (command === "mine" || command === "run") {
-    const target = Number(args.count || args.tokens || Infinity);
-    const workers = Number(args.workers || defaultWorkerCount());
-    const engine = args.engine || (fs.existsSync(NATIVE_MINER) ? "native" : "node");
-    const logEveryMs = Number(args["log-every-ms"] || (engine === "native" ? 1000 : 5000));
-
-    if (!["native", "node"].includes(engine)) throw new Error("--engine must be native or node");
-    if (!Number.isInteger(workers) || workers < 1) throw new Error("--workers must be >= 1");
-
-    let minted = 0, consecutiveFailures = 0;
-
-    // Validate session first
-    try { await client.api("GET", "/me"); }
-    catch (err) {
-      if (err.code === "UNAUTHORIZED") { log("error", "not logged in. Run: node rpow-cli.js set-cookies"); process.exitCode = 1; return; }
-      throw err;
+    if (args.all || args.accounts) {
+      const names = resolveAccountList(args);
+      if (!names.length) {
+        log("error", "no accounts configured. Add one with: node rpow-cli.js accounts add <name> --cookies \"...\"");
+        process.exitCode = 1; return;
+      }
+      await runMultiAccountMine(args, names);
+      return;
     }
-
-    log("success", "session valid, starting miner", { engine, workers, target: target === Infinity ? "unlimited" : target });
-
-    while (minted < target) {
-      // Get challenge
-      let challenge = client.state.challenge;
-      const expired = challenge?.expires_at && Date.now() >= Date.parse(challenge.expires_at) - 5000;
-      if (!challenge || expired) {
-        try {
-          challenge = await client.api("POST", "/challenge");
-          consecutiveFailures = 0;
-        } catch (err) {
-          if (err.code === "UNAUTHORIZED") { log("error", "session expired. Re-run: node rpow-cli.js set-cookies"); break; }
-          if (!isRecoverableMineError(err)) throw err;
-          consecutiveFailures++;
-          const delay = mineRetryDelayMs(consecutiveFailures, err);
-          log("warn", `challenge failed, retry in ${delay}ms`, { error: err.message });
-          await sleep(delay); continue;
-        }
-        client.state.challenge = challenge;
-        client.state.mining = { challenge_id: challenge.challenge_id, nonce: "0", hashes: "0" };
-        client.save();
-      }
-
-      log("info", "challenge", { id: challenge.challenge_id, difficulty: `${challenge.difficulty_bits} bits`, expires: challenge.expires_at });
-
-      // Mine
-      let solution;
-      try {
-        solution = engine === "native"
-          ? await mineSolutionNative(challenge, client.state, client.stateFile, logEveryMs, workers)
-          : await mineSolutionParallel(challenge, client.state, client.stateFile, logEveryMs, workers);
-      } catch (err) {
-        if (err.code === "CHALLENGE_EXPIRED") {
-          log("warn", "challenge expired, getting fresh one");
-          client.state.challenge = null; client.state.mining = null; client.save(); continue;
-        }
-        throw err;
-      }
-
-      log("info", "solution found", { nonce: solution.solution_nonce, speed: solution.speed, elapsed_ms: solution.elapsed_ms });
-
-      // Submit
-      try {
-        const result = await client.api("POST", "/mint", { challenge_id: challenge.challenge_id, solution_nonce: solution.solution_nonce });
-        minted++;
-        consecutiveFailures = 0;
-        client.state.last_mint = result;
-        client.state.challenge = null; client.state.mining = null;
-        client.save();
-        log("success", "minted", { ...result, minted, target: target === Infinity ? "unlimited" : target });
-
-        if (minted < target) { const d = postMintDelayMs(); log("info", `cooldown ${d}ms`); await sleep(d); }
-      } catch (err) {
-        if (err.code === "UNAUTHORIZED") { log("error", "session expired during mint. Re-run: set-cookies"); break; }
-        if (isRecoverableMineError(err)) {
-          consecutiveFailures++;
-          const delay = mineRetryDelayMs(consecutiveFailures, err);
-          log("warn", `mint failed, retry in ${delay}ms`, { error: err.message });
-          client.state.challenge = null; client.state.mining = null; client.save();
-          await sleep(delay); continue;
-        }
-        client.state.challenge = null; client.state.mining = null; client.save();
-        log("warn", "mint rejected, getting new challenge", { error: err.message });
-      }
-    }
-
-    log("success", "mining complete", { minted });
+    const client = buildClient(args);
+    await runSingleAccountMine(client, args);
     return;
   }
 
   // ─── LEDGER ───────────────────────────────────────────────────────────────
-  if (command === "ledger") { log("info", "ledger", await client.api("GET", "/ledger", undefined, { allowUnauthorized: true })); return; }
-  if (command === "activity") { log("info", "activity", await client.api("GET", "/activity")); return; }
+  if (command === "ledger") {
+    const client = buildClient(args);
+    log("info", "ledger", await client.api("GET", "/ledger", undefined, { allowUnauthorized: true }));
+    return;
+  }
+  if (command === "activity") {
+    const client = buildClient(args);
+    log("info", "activity", await client.api("GET", "/activity"));
+    return;
+  }
 
   // ─── SEND ─────────────────────────────────────────────────────────────────
   if (command === "send") {
+    const client = buildClient(args);
     const to = args.to || await promptLine("recipient email: ");
     const amount = Number(args.amount || await promptLine("amount: "));
     const result = await client.api("POST", "/send", { recipient_email: to, amount, idempotency_key: crypto.randomUUID() });
@@ -501,38 +836,61 @@ async function main() {
 
   // ─── LOGOUT ───────────────────────────────────────────────────────────────
   if (command === "logout") {
+    const client = buildClient(args);
     try { await client.api("POST", "/auth/logout"); } catch {}
     client.state.cookies = {};
     client.save();
-    log("success", "logged out");
+    log("success", "logged out", { state_file: client.stateFile });
     return;
   }
 
   // ─── HELP ─────────────────────────────────────────────────────────────────
   console.log(`
-RPOW2 CLI Miner - Cookie-based Authentication
+RPOW2 CLI Miner - Cookie-based Authentication (Multi-Account)
 
-SETUP:
+SETUP (single account, legacy):
   1. Open https://rpow2.com in your browser and login normally
   2. Open DevTools (F12) → Network tab → find any request to api.rpow2.com
   3. Copy the "Cookie" header value
   4. Run: node rpow-cli.js set-cookies --cookies "your_cookie_string_here"
 
+SETUP (multi-account):
+  node rpow-cli.js accounts add alice --cookies "..."
+  node rpow-cli.js accounts add bob   --cookies "..."
+  node rpow-cli.js accounts list
+  node rpow-cli.js mine --all                 # round-robin mine all accounts
+  node rpow-cli.js mine --account alice       # mine only one account
+  node rpow-cli.js mine --accounts alice,bob  # mine a specific subset
+
+ACCOUNT MANAGEMENT:
+  accounts list                          List all accounts and which is default
+  accounts add <name> --cookies "..."    Create account with cookies (or read interactively)
+  accounts add <name> --cookies-file F   Create account, read cookies from file F
+  accounts remove <name>                 Delete account state
+  accounts use <name>                    Set default account
+  accounts current                       Show current/default account
+  accounts import-legacy <name>          Move .rpow-session.json into accounts/<name>.json
+
 COMMANDS:
-  node rpow-cli.js set-cookies              Set session cookies from browser
-  node rpow-cli.js me                       Check session & balance
-  node rpow-cli.js mine                     Start mining (infinite)
-  node rpow-cli.js mine --count 10          Mine 10 tokens then stop
-  node rpow-cli.js send --to email --amount N   Send tokens
-  node rpow-cli.js ledger                   View ledger
-  node rpow-cli.js activity                 View activity
-  node rpow-cli.js logout                   Clear session
+  set-cookies [--account NAME]              Set/refresh cookies for selected account
+  me [--account NAME] [--all]               Check session & balance (single or all accounts)
+  mine [--account NAME]                     Start mining for selected account (infinite)
+  mine --count N                            Mine N tokens then stop
+  mine --all                                Round-robin mine across all configured accounts
+  mine --accounts a,b,c                     Round-robin mine across the listed accounts
+  send [--account NAME] --to email --amount N   Send tokens
+  ledger                                    View ledger
+  activity [--account NAME]                 View activity for selected account
+  logout [--account NAME]                   Clear session for selected account
+
+GLOBAL OPTIONS:
+  --account NAME         Use specific account from accounts/ directory
+  --state FILE           Override state file path (legacy single-file mode)
 
 MINING OPTIONS:
-  --workers ${defaultWorkerCount()}    CPU threads (default: auto-detect)
+  --workers ${defaultWorkerCount()}              CPU threads (default: auto-detect)
   --engine native|node   Mining engine (default: native if built)
-  --count N              Tokens to mine (default: unlimited)
-  --state FILE           Session file (default: .rpow-session.json)
+  --count N              Per-account token target (default: unlimited)
   --log-every-ms N       Progress log interval
 
 BUILD NATIVE MINER (faster):
